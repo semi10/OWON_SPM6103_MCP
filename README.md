@@ -2,7 +2,7 @@
 
 Lets Claude control an OWON SPM6103 bench power supply and read its multimeter over USB.
 
-> **Status:** works on a real unit with firmware V2.1.0 in Claude Code, including the approval questions, allowed ranges and the multimeter. It was tested up to 1.5 V output with no load. A load, a real fault and the multimeter's accuracy have not been tested.
+> **Status:** works on a real unit with firmware V2.1.0 in Claude Code, including the approval questions, allowed ranges and the multimeter. It was tested up to 1.5 V output with no load. A load, a real fault and the multimeter's accuracy have not been tested. Sweeps and logs have only been tested against a simulated supply.
 
 ## When it asks you
 
@@ -11,8 +11,9 @@ Lets Claude control an OWON SPM6103 bench power supply and read its multimeter o
 | Change voltage or current limit | Yes, unless the value is inside a range you allowed |
 | Change overvoltage or overcurrent protection | Always |
 | Turn the output on | Always |
+| Run a sweep | Always, once for the whole sweep, because it turns the output on |
 | Turn the output off | Never |
-| Read anything, or switch the multimeter's function or range | Never |
+| Read or log anything, or switch the multimeter's function or range | Never |
 
 To allow a range, tell Claude something like "you may set the voltage from 0 V to 9.5 V". The server then shows you that exact range to approve. Allowed ranges also apply while the output is on, and are forgotten when the server restarts.
 
@@ -41,6 +42,20 @@ The server looks for the supply's CH340 USB adapter and checks that an SPM6103 a
 | `request_allowed_range` | Ask you to allow a voltage or current range |
 | `withdraw_allowed_ranges` | Go back to asking about every change |
 | `read_multimeter` | Read the multimeter, optionally switching function or range |
+| `start_sweep` | Step the voltage or current limit with the output on, recording each point |
+| `start_log` | Record measurements at an interval, without changing anything |
+| `get_recording` | Show the progress, file and latest rows of a sweep or log |
+| `stop_recording` | Stop a sweep or log and keep its file |
+
+## Sweeps and logs
+
+Ask for something like "sweep from 0 to 5 V in 0.5 V steps and record the current" or "log the output every 10 seconds for an hour". Both can include the multimeter. One runs at a time, in the background, and writes a CSV file to `~/owon-spm6103-logs` (change it with `--log-dir`).
+
+A sweep starts with the output off, and ends with the output off and the setting back where it was. It also ends if the supply reports a fault, someone changes the settings or output on the front panel, or the server is closed.
+
+If the server is killed by force, the computer crashes or the USB cable is pulled during a sweep, the server cannot turn the output off. The supply then stays at the last setting, so set protection levels that your circuit can stand.
+
+With little or no load, the output voltage falls slowly. Give downward sweeps more time per point.
 
 ## Development
 
