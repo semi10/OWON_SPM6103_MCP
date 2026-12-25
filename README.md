@@ -48,6 +48,6 @@ The server looks for the supply's CH340 USB adapter and checks that an SPM6103 a
 uv run pytest
 ```
 
-With nothing connected to the output or the multimeter inputs, `uv run python scripts/hardware_test.py` checks a real supply. It switches the output on briefly at 1 to 1.5 V and restores the settings afterwards.
+With nothing connected to the output or the multimeter inputs, `uv run python scripts/check_hardware.py` checks a real supply. It switches the output on briefly at 1 to 1.5 V and restores the settings afterwards.
 
 See [capabilities and scope](docs/capabilities-and-scope.md) for what the device can do.
