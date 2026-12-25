@@ -1,10 +1,14 @@
-"""Hardware test for the SPM6103: 1 V / 0.1 A, nothing connected. Restores settings at the end."""
+"""Hardware test for the SPM6103: 1 V / 0.1 A, nothing connected. Restores settings at the end.
+
+--meter-only skips every supply step; --simulate uses no hardware.
+"""
 
 import sys, time
 from owon_spm6103_mcp.device import METER_FUNCTIONS, SPM6103
 from owon_spm6103_mcp.transport import SerialTransport, SimulatedTransport
 
 SIM = "--simulate" in sys.argv
+METER_ONLY = "--meter-only" in sys.argv
 
 
 class Logged:
@@ -58,48 +62,49 @@ meter_start = device.read_meter()
 print("  original meter:", meter_start)
 
 try:
-    step("Low settings, output off")
-    device.apply_settings({"voltage": 1.0, "current": 0.1})
-    device.apply_settings({"overvoltage_protection": 3.0, "overcurrent_protection": 0.2})
-    if device.output_is_on():
-        raise Stop("changing settings turned the output on")
-    print("  settings now:", device.read_settings())
+    if not METER_ONLY:
+        step("Low settings, output off")
+        device.apply_settings({"voltage": 1.0, "current": 0.1})
+        device.apply_settings({"overvoltage_protection": 3.0, "overcurrent_protection": 0.2})
+        if device.output_is_on():
+            raise Stop("changing settings turned the output on")
+        print("  settings now:", device.read_settings())
 
-    step("Output on")
-    device.turn_on()
-    for _ in range(6):
-        reading = device.measure()
-        if reading["faults"] or reading["current_A"] > 0.01 or reading["voltage_V"] > 1.2:
-            raise Stop(f"unexpected reading, is something connected? {reading}")
-        time.sleep(0.25)
-    print("  output state on:", device.output_is_on(), reading)
+        step("Output on")
+        device.turn_on()
+        for _ in range(6):
+            reading = device.measure()
+            if reading["faults"] or reading["current_A"] > 0.01 or reading["voltage_V"] > 1.2:
+                raise Stop(f"unexpected reading, is something connected? {reading}")
+            time.sleep(0.25)
+        print("  output state on:", device.output_is_on(), reading)
 
-    step("Change voltage while on: 1.5 V, then 1 V")
-    for volts in (1.5, 1.0):
-        device.apply_settings({"voltage": volts})
-        time.sleep(0.5)
-        print("  measured:", device.measure())
+        step("Change voltage while on: 1.5 V, then 1 V")
+        for volts in (1.5, 1.0):
+            device.apply_settings({"voltage": volts})
+            time.sleep(0.5)
+            print("  measured:", device.measure())
 
-    step("Output off")
-    device.turn_off()
-    for _ in range(3):
-        print("  measured:", device.measure())
-        time.sleep(0.5)
+        step("Output off")
+        device.turn_off()
+        for _ in range(3):
+            print("  measured:", device.measure())
+            time.sleep(0.5)
 
-    step("Meter inputs must read about 0 V before other functions are tried")
-    for name in ("dc_voltage", "ac_voltage"):
-        reading = device.read_meter(name, "auto")
-        print("  result:", reading)
-        if reading["value"] is None or abs(reading["value"]) > 0.5:
-            raise Stop("the multimeter inputs seem connected; skipped the other functions")
+    # AC is not checked: open inputs pick up enough stray AC to read over a volt.
+    step("Meter must read about 0 V DC before other functions are tried")
+    reading = device.read_meter("dc_voltage", "auto")
+    print("  result:", reading)
+    if reading["value"] is None or abs(reading["value"]) > 0.5:
+        raise Stop("the multimeter inputs seem connected; skipped the other functions")
 
     step("Meter functions: settling")
     for name, function in METER_FUNCTIONS.items():
         print(f" {name}")
         attempt(name, lambda: device._write(f"FUNC:{function.command}"))
-        for _ in range(5):
+        for _ in range(8):
             attempt(name, lambda: (device._query("FUNC?"), device._query("CONF?"), device._query("CONF:ALL?")))
-            time.sleep(0.3)
+            time.sleep(0.25)
 
     step("Meter ranges")
     for name, function in METER_FUNCTIONS.items():
@@ -113,8 +118,9 @@ except Exception as error:
     print(f"FAILED: {type(error).__name__}: {error}", flush=True)
 finally:
     step("Clean up")
-    attempt("turn off", device.turn_off)
-    attempt("restore settings", lambda: device.apply_settings(original))
+    if not METER_ONLY:
+        attempt("turn off", device.turn_off)
+        attempt("restore settings", lambda: device.apply_settings(original))
     attempt(
         "restore meter",
         lambda: device.read_meter(

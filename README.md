@@ -2,7 +2,7 @@
 
 Lets Claude control an OWON SPM6103 bench power supply and read its multimeter over USB.
 
-> **Status:** tested against a simulated supply. The connection and the read-only queries were confirmed on a real unit with firmware V2.1.0. Changing settings, switching the output and switching the multimeter have not been tried on hardware yet.
+> **Status:** setting changes and output switching work on a real unit with firmware V2.1.0, tested up to 1.5 V with no load. Fault handling has only been tested against a simulated supply.
 
 ## When it asks you
 

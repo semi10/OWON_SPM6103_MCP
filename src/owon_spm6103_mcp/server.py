@@ -48,7 +48,7 @@ class Answer(BaseModel):
 Approval = ElicitationResult[Answer]
 
 
-def create_server(device: SPM6103, output_settle_seconds: float = 0.5) -> MCPServer:
+def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPServer:
     mcp = MCPServer("OWON SPM6103", instructions=INSTRUCTIONS)
     # Only in memory, so a restart always goes back to asking about everything.
     allowed: dict[str, tuple[float, float]] = {}
@@ -219,7 +219,10 @@ def create_server(device: SPM6103, output_settle_seconds: float = 0.5) -> MCPSer
             if device.read_settings() != present:
                 raise ToolError("The settings changed while waiting for approval. Nothing was changed.")
             device.apply_settings(changes)
-            return status()
+            output_on = device.output_is_on()
+        if output_on:
+            time.sleep(output_settle_seconds)  # or the measurement would still show the old level
+        return status()
 
     @mcp.tool(annotations=changes_supply)
     @reports_errors
