@@ -2,7 +2,7 @@
 
 What the SPM6103 can do, how much of it is reachable over SCPI, and a proposed scope for the MCP server.
 
-Sources: OWON's SPM Series programming manual and user manual (not included here for copyright reasons; available from [OWON](https://www.owon.com.hk/download)), and where marked, a [reseller-hosted SPM datasheet](https://static.chipdip.ru/lib/783/DOC035783267.pdf) and the source of the open-source [owon-psu 0.0.6](https://pypi.org/project/owon-psu/) library. Nothing here has been tested on a real unit yet.
+Sources: OWON's SPM Series programming manual and user manual (not included here for copyright reasons; available from [OWON](https://www.owon.com.hk/download)), and where marked, a [reseller-hosted SPM datasheet](https://static.chipdip.ru/lib/783/DOC035783267.pdf) and the source of the open-source [owon-psu 0.0.6](https://pypi.org/project/owon-psu/) library. The connection and read-only queries were confirmed on a real unit with firmware V2.1.0 (see [what the device answered](#to-check-on-the-real-device)); the rest is untested.
 
 ## The device
 
@@ -94,10 +94,10 @@ The manuals omit the serial settings and line terminator. The owon-psu library, 
 
 ## To check on the real device
 
-1. Which device name Linux gives it (probably `/dev/ttyUSB0` or `/dev/ttyACM0`), and that `*IDN?` answers at 115200 baud.
-2. Separator in `MEAS:ALL?` and `MEAS:ALL:INFO?` (the manual prints spaces), and whether flags are `1` or `ON`.
+1. **Confirmed:** it appears as a CH340 adapter (`1a86:7523`) at `/dev/ttyUSB0`, and answers at 115200 baud with `\n` line endings.
+2. **Confirmed:** fields are separated by commas and flags are `ON`/`OFF`, also for `OUTP?`. `MEAS:ALL?` returns only voltage and current, not power.
 3. The device's reply to a bad command or out-of-range value.
-4. Whether `FUNC?` works, and how to return current measurement to auto range.
+4. `FUNC?` works (**confirmed**: `VOLT:DC`). Still open: how to return current measurement to auto range.
 5. Settling time after changing multimeter function or range.
 6. Whether opening the port, `SYST:REM` or `*RST` changes the output state.
 7. Whether `VOLT` accepts a value above the current OVP setting.
