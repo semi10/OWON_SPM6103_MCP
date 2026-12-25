@@ -7,8 +7,11 @@ the answer never passes through the model or appears in a tool's arguments.
 import argparse
 import functools
 import math
+import os
+import signal
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -18,6 +21,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .device import PROTECTION_FOR, SETTINGS, SPM6103
+from .recorder import Recorder, SweepPlan
 from .transport import DeviceError, SerialTransport, SimulatedTransport
 
 INSTRUCTIONS = """\
@@ -26,7 +30,7 @@ The user is asked to approve every settings change, unless it is inside a range 
 allowed, and every time the output is turned on. If the user says no or does not answer,
 stop and ask what they want; do not retry or work around it. When the user describes a range
 they allow, call request_allowed_range with exactly that range. Turning the output off never
-needs approval."""
+needs approval. Sweeps and logs run in the background; follow them with get_recording."""
 
 RangeName = Literal["voltage", "current"]
 MeterFunctionName = Literal[
@@ -48,7 +52,7 @@ class Answer(BaseModel):
 Approval = ElicitationResult[Answer]
 
 
-def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPServer:
+def create_server(device: SPM6103, recorder: Recorder, output_settle_seconds: float = 1.0) -> MCPServer:
     mcp = MCPServer("OWON SPM6103", instructions=INSTRUCTIONS)
     # Only in memory, so a restart always goes back to asking about everything.
     allowed: dict[str, tuple[float, float]] = {}
@@ -62,7 +66,7 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 return function(*args, **kwargs)
-            except (DeviceError, ValueError) as error:
+            except (DeviceError, ValueError, OSError) as error:
                 raise ToolError(str(error)) from error
 
         return wrapper
@@ -114,10 +118,30 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
                 "warnings": trip_warnings(settings),
             }
 
+    def require_no_sweep() -> None:
+        if recorder.sweeping:
+            raise ToolError("A sweep is running. Wait for it, or stop it with stop_recording.")
+
+    def recording_status(row_limit: int = 0) -> dict[str, Any]:
+        recording = recorder.latest
+        if recording is None:
+            return {"state": "none", "message": "Nothing has been recorded since the server started."}
+        rows = list(recording.rows)
+        return {
+            "kind": recording.kind,
+            "state": recording.state,
+            "message": recording.message,
+            "file": str(recording.path),
+            "row_count": recording.row_count,
+            "missed_readings": recording.missed,
+            "latest_rows": rows[max(0, len(rows) - row_limit) :],
+        }
+
     # --- resolvers: run by the SDK before a tool, never supplied by the model ------
 
     @reports_errors
     def present_settings() -> dict[str, float]:
+        require_no_sweep()
         return device.read_settings()
 
     Present = Annotated[dict[str, float], Resolve(present_settings)]
@@ -165,6 +189,38 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
         values = "; ".join(f"{SETTINGS[name].label} {SETTINGS[name].format(present[name])}" for name in SETTINGS)
         warnings = "".join(f" Warning: {text}" for text in trip_warnings(present))
         return ask(ctx, f"Turn the output ON? {values}.{warnings}")
+
+    @reports_errors
+    def sweep_plan(
+        quantity: RangeName, start: float, stop: float, step: float, seconds_per_point: float
+    ) -> SweepPlan:
+        if recorder.running:
+            raise ToolError(f"A {recorder.running.kind} is already running. Stop it first.")
+        if device.output_is_on():
+            raise ToolError("Turn the output off first. A sweep switches it on and off itself.")
+        return SweepPlan.create(
+            quantity, checked(quantity, start), checked(quantity, stop), step, seconds_per_point
+        )
+
+    Plan = Annotated[SweepPlan, Resolve(sweep_plan)]
+
+    def approve_sweep(ctx: Context, present: Present, plan: Plan) -> Elicit[Answer]:
+        setting = SETTINGS[plan.quantity]
+        low, high = min(plan.points), max(plan.points)
+        others = "; ".join(
+            f"{SETTINGS[name].label} {SETTINGS[name].format(present[name])}"
+            for name in SETTINGS
+            if name != plan.quantity
+        )
+        notes = [f"Warning: {text}" for text in trip_warnings({**present, plan.quantity: high})]
+        if plan.quantity in allowed and not all(in_allowed_range(plan.quantity, v) for v in (low, high)):
+            notes.insert(0, f"This goes outside your allowed {describe_range(plan.quantity)}.")
+        return ask(
+            ctx,
+            f"Turn the output ON and sweep the {setting.label.lower()} from {setting.format(plan.points[0])} "
+            f"to {setting.format(plan.points[-1])} in {len(plan.points)} points, "
+            f"{plan.dwell_seconds:g} s each? {others}. The output is turned off at the end. {' '.join(notes)}".strip(),
+        )
 
     @reports_errors
     def checked_range(quantity: RangeName, minimum: float, maximum: float) -> tuple[float, float]:
@@ -215,6 +271,7 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
         changes always ask. Never turns the output on, but takes effect at once if it is on.
         """
         require_yes(approval)
+        require_no_sweep()
         with device.lock:
             if device.read_settings() != present:
                 raise ToolError("The settings changed while waiting for approval. Nothing was changed.")
@@ -231,6 +288,7 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
     ) -> dict[str, Any]:
         """Turn the supply output on at its present settings. Always asks the user first."""
         require_yes(approval)
+        require_no_sweep()
         with device.lock:
             if device.output_is_on():
                 return status()
@@ -254,7 +312,9 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
     @mcp.tool(annotations=makes_safer)
     @reports_errors
     def turn_output_off() -> dict[str, Any]:
-        """Turn the supply output off right away. Never asks."""
+        """Turn the supply output off right away, ending any sweep. Never asks."""
+        if recorder.sweeping:
+            recorder.request_stop()
         device.turn_off()
         return status()
 
@@ -295,9 +355,70 @@ def create_server(device: SPM6103, output_settle_seconds: float = 1.0) -> MCPSer
 
         Before switching function, make sure the leads suit it: current uses other sockets than
         voltage, and resistance, diode, continuity and capacitance need an unpowered circuit.
-        A null value means over range or nothing connected; see 'raw'.
+        A null value means over range or nothing connected; see 'raw'. The function and range
+        cannot be changed while a recording is running.
         """
+        if recorder.running and (function or range):
+            raise ToolError("Stop the recording before changing the multimeter's function or range.")
         return device.read_meter(function, range)
+
+    @mcp.tool(annotations=changes_supply)
+    @reports_errors
+    def start_sweep(
+        quantity: RangeName,
+        start: float,
+        stop: float,
+        step: float,
+        present: Present,
+        plan: Plan,
+        approval: Annotated[Approval, Resolve(approve_sweep)],
+        seconds_per_point: Annotated[float, Field(description="0.2 to 60")] = 1.0,
+        record_multimeter: Annotated[
+            bool, Field(description="Also record the multimeter; set its function first with read_multimeter")
+        ] = False,
+    ) -> dict[str, Any]:
+        """Step the voltage or current limit with the output on, recording each point to a CSV file.
+
+        The output must be off to start. Always asks the user once for the whole sweep. It ends
+        early on a fault or a change at the front panel. At the end the output is turned off and
+        the setting goes back to what it was. Returns at once; follow it with get_recording.
+        """
+        require_yes(approval)
+        recorder.start_sweep(plan, present, record_multimeter)
+        return recording_status()
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+    @reports_errors
+    def start_log(
+        duration_seconds: Annotated[float, Field(ge=1, le=7 * 86400)],
+        interval_seconds: Annotated[float, Field(ge=0.2, le=3600)] = 1.0,
+        record_multimeter: Annotated[
+            bool, Field(description="Also record the multimeter; set its function first with read_multimeter")
+        ] = False,
+    ) -> dict[str, Any]:
+        """Record the supply's measurements to a CSV file without changing anything. Never asks.
+
+        Works with the output on or off, and supply settings can be changed meanwhile. Returns at
+        once; follow it with get_recording.
+        """
+        recorder.start_log(duration_seconds, interval_seconds, record_multimeter)
+        return recording_status()
+
+    @mcp.tool(annotations=read_only)
+    def get_recording(
+        wait_seconds: Annotated[float, Field(ge=0, le=30, description="Wait this long for the end")] = 0,
+        rows: Annotated[int, Field(ge=0, le=1000, description="How many of the latest rows to return")] = 20,
+    ) -> dict[str, Any]:
+        """Show the running or latest sweep or log: its state, CSV file and latest rows."""
+        recorder.wait(wait_seconds)
+        return recording_status(rows)
+
+    @mcp.tool(annotations=makes_safer)
+    def stop_recording() -> dict[str, Any]:
+        """Stop the running sweep or log and keep its file. A sweep turns the output off. Never asks."""
+        recorder.request_stop()
+        recorder.wait(10)
+        return recording_status(20)
 
     return mcp
 
@@ -307,6 +428,28 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--port", help="serial port, such as /dev/ttyUSB0 (default: find it)")
     source.add_argument("--simulate", action="store_true", help="use a simulated supply")
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path.home() / "owon-spm6103-logs",
+        help="folder for CSV files (default: %(default)s)",
+    )
     options = parser.parse_args()
     transport = SimulatedTransport() if options.simulate else SerialTransport(options.port)
-    create_server(SPM6103(transport)).run("stdio")
+    device = SPM6103(transport)
+    recorder = Recorder(device, options.log_dir)
+
+    def end_recording() -> None:
+        recorder.request_stop()
+        recorder.wait(10)
+
+    def terminate(signum: int, frame: object) -> None:
+        end_recording()
+        os._exit(0)
+
+    # A sweep must not leave the output on when the client closes or stops the server.
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        create_server(device, recorder).run("stdio")
+    finally:
+        end_recording()
