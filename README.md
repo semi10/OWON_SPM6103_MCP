@@ -2,7 +2,7 @@
 
 Lets Claude control an OWON SPM6103 bench power supply and read its multimeter over USB.
 
-> **Status:** works on a real unit with firmware V2.1.0 in Claude Code, including the approval questions, allowed ranges and the multimeter. It was tested up to 1.5 V output with no load. A load, a real fault and the multimeter's accuracy have not been tested. Sweeps and logs have only been tested against a simulated supply.
+> **Status:** works on a real unit with firmware V2.1.0 in Claude Code, including the approval questions, allowed ranges, the multimeter, sweeps and logs. All of it was tried with nothing connected. A load, a real fault and the multimeter's accuracy have not been tested.
 
 ## When it asks you
 
