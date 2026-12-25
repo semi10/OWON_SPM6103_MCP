@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -93,10 +94,24 @@ def _flag(text: str, command: str) -> bool:
 class SPM6103:
     """Hold `lock` to keep a sequence of calls from interleaving with others."""
 
-    def __init__(self, transport: Transport, meter_settle_seconds: float = 1.0) -> None:
+    # The meter takes 0.3 to 0.4 s to switch function, ignores range commands meanwhile, and
+    # then reads zero for up to 1 s more. On continuity that would look like a short circuit.
+    METER_SWITCH_TIMEOUT = 3.0
+    METER_AUTORANGE_TIMEOUT = 10.0
+    METER_POLL_SECONDS = 0.1
+
+    def __init__(
+        self,
+        transport: Transport,
+        meter_settle_seconds: float = 1.5,
+        meter_autorange_seconds: float = 1.0,
+    ) -> None:
         self._transport = transport
         self._meter_settle_seconds = meter_settle_seconds
+        self._meter_autorange_seconds = meter_autorange_seconds
         self.lock = threading.RLock()
+        # Separate, so that turning the output off never waits for the slow multimeter.
+        self._meter_lock = threading.Lock()
 
     def _query(self, command: str) -> str:
         with self.lock:
@@ -175,21 +190,30 @@ class SPM6103:
         raise DeviceError(f"COULD NOT CONFIRM THAT THE OUTPUT IS OFF: {problem}. Switch it off by hand.")
 
     def read_meter(self, function: str | None = None, meter_range: str | None = None) -> dict[str, Any]:
-        with self.lock:
+        with self._meter_lock:
             active = self._active_meter_function()
             name = function or active
-            commands = self._range_commands(name, meter_range)
+            range_command = self._range_command(name, meter_range)
             if name != active:
-                commands.insert(0, f"FUNC:{METER_FUNCTIONS[name].command}")
-            for command in commands:
-                self._write(command)
-        if commands:
-            time.sleep(self._meter_settle_seconds)
+                self._write(f"FUNC:{METER_FUNCTIONS[name].command}")
+                self._wait_for_meter(lambda: self._meter_shows(name), f"switch to {name}")
+                time.sleep(self._meter_settle_seconds)
+            if range_command and not self._meter_has_range(name, meter_range):
+                self._write(range_command)
+                self._wait_for_meter(
+                    lambda: self._meter_has_range(name, meter_range), f"switch {name} to range {meter_range}"
+                )
+                time.sleep(self._meter_settle_seconds)
+            if name != active or range_command:
+                self._wait_for_autorange()
+            return self._meter_reading(name)
+
+    def _meter_reading(self, name: str) -> dict[str, Any]:
         with self.lock:
-            if (now := self._active_meter_function()) != name:
-                raise DeviceError(f"The multimeter is set to {now}, not {name}.")
-            _, _, reading = self._query("CONF?").partition(" ")
-            detail = self._query("CONF:ALL?").split(",")
+            shown, _, reading = self._query("CONF?").partition(" ")
+            mode, meter_range = self._meter_range()
+        if shown != METER_FUNCTIONS[name].command:
+            raise DeviceError(f"The multimeter was switched away from {name} during the reading.")
         try:
             value = float(reading)
         except ValueError:
@@ -199,9 +223,50 @@ class SPM6103:
             "value": value,
             "unit": METER_FUNCTIONS[name].unit,
             "raw": reading.strip(),
-            "range_mode": detail[2].strip().lower() if len(detail) > 2 else None,
-            "range": detail[3].strip() if len(detail) > 3 else None,
+            "range_mode": mode,
+            "range": meter_range or None,
         }
+
+    def _meter_range(self) -> tuple[str, str]:
+        """The range mode and range, such as ("manual", "2kohm")."""
+        command = "CONF:ALL?"
+        fields = self._query(command).split(",")
+        if len(fields) != 4:
+            raise DeviceError(f"Unexpected answer to {command!r}: {','.join(fields)!r}.")
+        return fields[2].strip().lower(), fields[3].replace(" ", "").replace("Ohm", "ohm")
+
+    def _meter_shows(self, name: str) -> bool:
+        # While switching, FUNC? and CONF? can disagree with each other.
+        with self.lock:
+            command = METER_FUNCTIONS[name].command
+            return self._query("FUNC?") == command and self._query("CONF?").partition(" ")[0] == command
+
+    def _meter_has_range(self, name: str, wanted: str | None) -> bool:
+        mode, meter_range = self._meter_range()
+        if wanted == "auto":
+            return mode == "auto"
+        # AC current can report its 200mA range as "AUTO" although it has no auto command.
+        return meter_range == wanted and (mode == "manual" or not METER_FUNCTIONS[name].has_auto)
+
+    def _wait_for_meter(self, ready: Callable[[], bool], action: str) -> None:
+        deadline = time.monotonic() + self.METER_SWITCH_TIMEOUT
+        while not ready():
+            if time.monotonic() > deadline:
+                raise DeviceError(f"The multimeter did not {action}.")
+            time.sleep(self.METER_POLL_SECONDS)
+
+    def _wait_for_autorange(self) -> None:
+        """Wait until auto range stops moving, since it reads "OL" while it steps up."""
+        deadline = time.monotonic() + self.METER_AUTORANGE_TIMEOUT
+        mode, last = self._meter_range()
+        since = time.monotonic()
+        while mode == "auto" and time.monotonic() - since < self._meter_autorange_seconds:
+            if time.monotonic() > deadline:
+                raise DeviceError("The multimeter's auto range did not settle. Try a fixed range.")
+            time.sleep(self.METER_POLL_SECONDS)
+            mode, now = self._meter_range()
+            if now != last:
+                last, since = now, time.monotonic()
 
     def _active_meter_function(self) -> str:
         reply = self._query("FUNC?")
@@ -211,13 +276,13 @@ class SPM6103:
         raise DeviceError(f"Unexpected answer to 'FUNC?': {reply!r}.")
 
     @staticmethod
-    def _range_commands(name: str, meter_range: str | None) -> list[str]:
+    def _range_command(name: str, meter_range: str | None) -> str | None:
         if meter_range is None:
-            return []
+            return None
         function = METER_FUNCTIONS[name]
         if meter_range == "auto" and function.has_auto:
-            return [f"{function.command}:RANG:AUTO ON"]
+            return f"{function.command}:RANG:AUTO ON"
         if meter_range in function.ranges:
-            return [f"{function.command}:RANG {function.ranges[meter_range]}"]
+            return f"{function.command}:RANG {function.ranges[meter_range]}"
         choices = (["auto"] if function.has_auto else []) + list(function.ranges)
         raise ValueError(f"{name} has no range {meter_range!r}. Choose from: {', '.join(choices) or 'none'}.")

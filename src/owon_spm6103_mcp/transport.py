@@ -98,8 +98,8 @@ class SerialTransport:
 class SimulatedTransport:
     """A stand-in SPM6103 with a resistor across its output.
 
-    Reply formats copy a real unit with firmware V2.1.0, except "ON" from OUTP?,
-    the operating modes other than standby, and "ERR", which are assumed.
+    Reply formats and the multimeter's slow switching copy a real unit with firmware
+    V2.1.0. Fault flags, the fault mode and "ERR" are assumed from the manual.
     """
 
     def __init__(self, load_ohms: float = 10.0) -> None:
@@ -109,7 +109,10 @@ class SimulatedTransport:
         self.output = False
         self.tripped = {"voltage": False, "current": False}
         self.function = "VOLT:DC"
-        self.range = "AUTO"
+        self.range_mode = "AUTO"
+        self.range = "2V"
+        self.next_function: str | None = None
+        self.polls_until_switched = 0
         self.sent: list[str] = []
 
     def write(self, command: str) -> None:
@@ -123,12 +126,13 @@ class SimulatedTransport:
             self.output = value == "ON"
             self.tripped = {"voltage": False, "current": False}
         elif name.startswith("FUNC:"):
-            self.function = name.removeprefix("FUNC:")
-            self.range = "AUTO"
-        elif name.endswith(":RANG"):
-            self.range = value
-        elif name.endswith(":RANG:AUTO"):
-            self.range = "AUTO"
+            self.next_function = name.removeprefix("FUNC:")
+            self.polls_until_switched = 3
+        elif name.endswith((":RANG", ":RANG:AUTO")):
+            if self.next_function is None:  # a real unit ignores this while switching
+                self.range_mode = "AUTO" if name.endswith("AUTO") else "Manual"
+                if self.range_mode == "Manual":
+                    self.range = self._range_label(name.removesuffix(":RANG"), float(value))
         else:
             raise DeviceError(f"The supply answered 'ERR' to {command!r}.")
 
@@ -144,15 +148,38 @@ class SimulatedTransport:
         if command == "MEAS:ALL:INFO?":
             flags = ["ON" if tripped else "OFF" for tripped in self.tripped.values()]
             return f"{volts:.3f},{amps:.3f},{volts * amps:.3f},{','.join(flags)},OFF,{mode}"
+        self._advance_switch()
         if command == "FUNC?":
             return self.function
         reading = volts if self.function == "VOLT:DC" else 0.0
         if command == "CONF?":
             return f"{self.function} {reading:+.4E}"
         if command == "CONF:ALL?":
-            mode_name = "AUTO" if self.range == "AUTO" else "Manual"
-            return f"{self.function},{reading:+.4f},{mode_name},{self.range}"
+            return f"{self.function},{reading:+.4f},{self.range_mode},{self.range}"
         raise DeviceError(f"The supply answered 'ERR' to {command!r}.")
+
+    def _advance_switch(self) -> None:
+        if self.next_function is None:
+            return
+        self.polls_until_switched -= 1
+        if self.polls_until_switched <= 0:
+            self.function, self.next_function = self.next_function, None
+            self.range_mode, self.range = {
+                "VOLT:DC": ("AUTO", "2V"),
+                "VOLT:AC": ("AUTO", "2V"),
+                "CURR:DC": ("Manual", "10A"),
+                "CURR:AC": ("Manual", "10A"),
+                "RES": ("AUTO", "200 Ohm"),
+                "CAP": ("AUTO", "20nF"),
+            }.get(self.function, ("Manual", ""))
+
+    @staticmethod
+    def _range_label(function: str, value: float) -> str:
+        if function == "RES":
+            scale, prefix = (1e6, "M") if value >= 1e6 else (1e3, "k") if value >= 1e3 else (1, "")
+            return f"{value / scale:g}{prefix} Ohm"
+        unit = function[0].replace("C", "A")
+        return f"{value * 1000:g}m{unit}" if value < 1 else f"{value:g}{unit}"
 
     def _measure(self) -> tuple[float, float, int]:
         if self.output:

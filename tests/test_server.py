@@ -12,7 +12,7 @@ import pytest
 from mcp import Client, StdioServerParameters
 from mcp.types import ElicitResult
 
-from owon_spm6103_mcp.device import SPM6103
+from owon_spm6103_mcp.device import METER_FUNCTIONS, SPM6103
 from owon_spm6103_mcp.server import create_server
 from owon_spm6103_mcp.transport import DeviceError, SerialTransport, SimulatedTransport
 
@@ -27,7 +27,10 @@ class Bench:
 
     def __init__(self, mode: str) -> None:
         self.sim = SimulatedTransport()
-        self.server = create_server(SPM6103(self.sim, meter_settle_seconds=0), output_settle_seconds=0)
+        self.device = SPM6103(self.sim, meter_settle_seconds=0, meter_autorange_seconds=0)
+        self.device.METER_POLL_SECONDS = 0
+        self.device.METER_SWITCH_TIMEOUT = 0.1
+        self.server = create_server(self.device, output_settle_seconds=0)
         self.mode = mode
         self.reply = YES
         self.questions: list[str] = []
@@ -184,10 +187,44 @@ def test_multimeter(bench):
     reading = bench.ok("read_multimeter")
     assert (reading["function"], reading["value"], reading["unit"]) == ("dc_voltage", 0.0, "V")
     assert bench.writes == []
-    assert bench.ok("read_multimeter", function="resistance", range="2kohm")["range"] == "2E3"
+    assert bench.ok("read_multimeter", function="resistance", range="2kohm")["range"] == "2kohm"
     assert bench.writes == ["FUNC:RES", "RES:RANG 2E3"]
     assert "auto, 200mV" in bench.fails("read_multimeter", function="dc_voltage", range="7V")
     assert bench.questions == []
+
+
+def test_every_multimeter_function_and_range():
+    device = Bench("auto").device
+    for name, function in METER_FUNCTIONS.items():
+        assert device.read_meter(name)["function"] == name
+        for meter_range in function.ranges:
+            reading = device.read_meter(name, meter_range)
+            assert (reading["range_mode"], reading["range"]) == ("manual", meter_range)
+        if function.has_auto:
+            assert device.read_meter(name, "auto")["range_mode"] == "auto"
+
+
+@pytest.mark.parametrize("ignored", ["FUNC", "RES:RANG"])
+def test_multimeter_switch_that_does_not_take_is_reported(bench, ignored):
+    write = bench.sim.write
+    bench.sim.write = lambda command: None if command.startswith(ignored) else write(command)
+    assert "did not switch" in bench.fails("read_multimeter", function="resistance", range="2kohm")
+
+
+def test_reading_waits_for_auto_range(bench):
+    ranges = iter(["200 Ohm", "2k Ohm", "20k Ohm"])
+    query = bench.sim.query
+
+    def climbing(command):
+        if command == "CONF?" and bench.sim.function == "RES":
+            return "RES +1.5000E+04" if bench.sim.range == "20k Ohm" else "RES OL"
+        if command == "CONF:ALL?":
+            bench.sim.range = next(ranges, "20k Ohm")
+        return query(command)
+
+    bench.sim.query = climbing
+    bench.device._meter_autorange_seconds = 0.05
+    assert bench.ok("read_multimeter", function="resistance")["value"] == 15000
 
 
 def test_multimeter_overload(bench):

@@ -2,7 +2,7 @@
 
 What the SPM6103 can do, how much of it is reachable over SCPI, and a proposed scope for the MCP server.
 
-Sources: OWON's SPM Series programming manual and user manual (not included here for copyright reasons; available from [OWON](https://www.owon.com.hk/download)), and where marked, a [reseller-hosted SPM datasheet](https://static.chipdip.ru/lib/783/DOC035783267.pdf) and the source of the open-source [owon-psu 0.0.6](https://pypi.org/project/owon-psu/) library. The connection and read-only queries were confirmed on a real unit with firmware V2.1.0 (see [what the device answered](#to-check-on-the-real-device)); the rest is untested.
+Sources: OWON's SPM Series programming manual and user manual (not included here for copyright reasons; available from [OWON](https://www.owon.com.hk/download)), and where marked, a [reseller-hosted SPM datasheet](https://static.chipdip.ru/lib/783/DOC035783267.pdf) and the source of the open-source [owon-psu 0.0.6](https://pypi.org/project/owon-psu/) library. The connection, supply settings, output switching (up to 1.5 V, no load) and multimeter functions were tried on a real unit with firmware V2.1.0 (see [what the device answered](#to-check-on-the-real-device)); the rest is untested.
 
 ## The device
 
@@ -98,11 +98,11 @@ The manuals omit the serial settings and line terminator. The owon-psu library, 
 2. **Confirmed:** fields are separated by commas and flags are `ON`/`OFF`, also for `OUTP?`. `MEAS:ALL?` returns only voltage and current, not power.
 3. The device's reply to a bad command or out-of-range value.
 4. `FUNC?` works (**confirmed**: `VOLT:DC`). Still open: how to return current measurement to auto range.
-5. Settling time after changing multimeter function or range.
+5. **Measured:** a new multimeter function shows up after 0.3 to 0.4 s, range commands sent sooner can be ignored, and readings can be a false zero for about 1 s. Resistance auto range needs several seconds with open inputs.
 6. Whether opening the port, `SYST:REM` or `*RST` changes the output state.
 7. Whether `VOLT` accepts a value above the current OVP setting.
 
-Items 1 to 5 can be checked with the output off and nothing connected.
+Items 3 and 4 can be checked with the output off and nothing connected.
 
 ## Suggested build
 
